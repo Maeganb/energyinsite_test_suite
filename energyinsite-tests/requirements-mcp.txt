@@ -1,0 +1,7 @@
+# MCP Server Dependencies (Optional - for Claude integration)
+# Only install if you want Claude Desktop to interact with tests
+
+mcp==0.1.0                   # Model Context Protocol
+fastapi==0.104.1            # For MCP server
+uvicorn==0.24.0             # ASGI server
+pydantic==2.5.0             # Data validation

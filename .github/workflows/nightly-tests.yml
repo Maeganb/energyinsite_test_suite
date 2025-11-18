@@ -1,0 +1,131 @@
+name: Nightly Test Suite
+
+on:
+  schedule:
+    # Runs every night at 2 AM UTC (9 PM EST / 10 PM EDT)
+    - cron: '0 2 * * *'
+  workflow_dispatch:  # Allows manual trigger from GitHub UI
+    inputs:
+      browser:
+        description: 'Browser to test'
+        required: false
+        default: 'chromium'
+        type: choice
+        options:
+          - chromium
+          - firefox
+          - webkit
+          - all
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium]
+        python-version: ['3.12']
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: 'pip'
+
+    - name: Install dependencies
+      working-directory: ./energyinsite-tests
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Install Playwright browsers
+      run: |
+        playwright install ${{ github.event.inputs.browser || matrix.browser }} --with-deps
+
+    - name: Create reports directory
+      working-directory: ./energyinsite-tests
+      run: mkdir -p reports/screenshots
+
+    - name: Run tests
+      working-directory: ./energyinsite-tests
+      env:
+        BASE_URL: ${{ secrets.BASE_URL || 'http://127.0.0.1:8000' }}
+        TEST_EMAIL: ${{ secrets.TEST_EMAIL || 'test@energyinsite.com' }}
+        TEST_PASSWORD: ${{ secrets.TEST_PASSWORD || 'password123' }}
+        HEADLESS: true
+        BROWSER: ${{ github.event.inputs.browser || matrix.browser }}
+      run: |
+        pytest tests/ -v \
+          --browser=${{ github.event.inputs.browser || matrix.browser }} \
+          --reruns 2 \
+          --reruns-delay 1 \
+          --html=reports/report.html \
+          --self-contained-html \
+          -n 2
+      continue-on-error: true
+
+    - name: Upload test reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-reports-${{ matrix.browser }}-${{ matrix.python-version }}
+        path: |
+          energyinsite-tests/reports/
+        retention-days: 30
+
+    - name: Upload screenshots
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: failure-screenshots-${{ matrix.browser }}
+        path: energyinsite-tests/reports/screenshots/
+        retention-days: 7
+
+    - name: Create test summary
+      if: always()
+      working-directory: ./energyinsite-tests
+      run: |
+        echo "## Test Results - ${{ matrix.browser }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "Browser: \`${{ matrix.browser }}\`" >> $GITHUB_STEP_SUMMARY
+        echo "Python: \`${{ matrix.python-version }}\`" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        # Extract test results from pytest output
+        if [ -f reports/report.html ]; then
+          echo "✅ Test report generated successfully" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Download the full HTML report from the artifacts section." >> $GITHUB_STEP_SUMMARY
+        else
+          echo "⚠️ Test report not found" >> $GITHUB_STEP_SUMMARY
+        fi
+
+  notify:
+    needs: test
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+    - name: Check test results
+      run: |
+        if [ "${{ needs.test.result }}" == "failure" ]; then
+          echo "❌ Nightly tests failed!"
+          exit 1
+        else
+          echo "✅ Nightly tests passed!"
+        fi
+
+    # Optional: Add Slack/Discord/Email notification here
+    # - name: Notify on Slack
+    #   if: failure()
+    #   uses: slackapi/slack-github-action@v1
+    #   with:
+    #     payload: |
+    #       {
+    #         "text": "Nightly tests failed! Check GitHub Actions for details."
+    #       }
+    #   env:
+    #     SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

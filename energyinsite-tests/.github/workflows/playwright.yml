@@ -1,0 +1,166 @@
+name: Playwright Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  schedule:
+    # Run nightly at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      test_suite:
+        description: 'Test suite to run'
+        required: true
+        default: 'smoke'
+        type: choice
+        options:
+          - smoke
+          - regression
+          - all
+
+jobs:
+  test:
+    name: Run Playwright Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium]  # Add firefox, webkit if needed
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      
+      - name: Install Playwright browsers
+        run: |
+          playwright install --with-deps ${{ matrix.browser }}
+      
+      - name: Setup mock app
+        run: |
+          # If mock_app is in the repo, start it in background
+          # Otherwise, this step can be removed when testing real app
+          cd mock_app
+          python server.py &
+          sleep 5
+          curl http://localhost:8000 || echo "Mock app not available"
+        continue-on-error: true
+      
+      - name: Determine test suite
+        id: test_suite
+        run: |
+          if [ "${{ github.event_name }}" == "push" ] && [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            echo "suite=smoke" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event_name }}" == "pull_request" ]; then
+            echo "suite=regression" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event_name }}" == "schedule" ]; then
+            echo "suite=all" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "suite=${{ github.event.inputs.test_suite }}" >> $GITHUB_OUTPUT
+          else
+            echo "suite=smoke" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Run smoke tests
+        if: steps.test_suite.outputs.suite == 'smoke'
+        run: |
+          pytest -m smoke --browser=${{ matrix.browser }} -v
+      
+      - name: Run regression tests
+        if: steps.test_suite.outputs.suite == 'regression'
+        run: |
+          pytest -m "smoke or regression" --browser=${{ matrix.browser }} -v
+      
+      - name: Run all tests
+        if: steps.test_suite.outputs.suite == 'all'
+        run: |
+          pytest --browser=${{ matrix.browser }} -v
+      
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: playwright-report-${{ matrix.browser }}
+          path: reports/report.html
+          retention-days: 30
+      
+      - name: Upload screenshots
+        if: failure()
+        uses: actions/upload-artifact@v3
+        with:
+          name: screenshots-${{ matrix.browser }}
+          path: reports/screenshots/
+          retention-days: 7
+      
+      - name: Upload videos
+        if: failure()
+        uses: actions/upload-artifact@v3
+        with:
+          name: videos-${{ matrix.browser }}
+          path: reports/videos/
+          retention-days: 7
+      
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: test-logs-${{ matrix.browser }}
+          path: reports/test.log
+          retention-days: 7
+      
+      - name: Comment PR with results
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const fs = require('fs');
+            const logPath = 'reports/test.log';
+            let comment = '## 🎭 Playwright Test Results\n\n';
+            comment += `**Browser:** ${{ matrix.browser }}\n`;
+            comment += `**Test Suite:** ${{ steps.test_suite.outputs.suite }}\n`;
+            comment += `**Status:** ${{ job.status }}\n\n`;
+            
+            if (fs.existsSync(logPath)) {
+              const log = fs.readFileSync(logPath, 'utf8');
+              const lines = log.split('\n').slice(-50);  // Last 50 lines
+              comment += '<details><summary>View Logs</summary>\n\n```\n';
+              comment += lines.join('\n');
+              comment += '\n```\n</details>';
+            }
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+  # Optional: Create a status check
+  status:
+    name: Test Status
+    runs-on: ubuntu-latest
+    needs: test
+    if: always()
+    steps:
+      - name: Check test results
+        run: |
+          if [ "${{ needs.test.result }}" == "success" ]; then
+            echo "✅ All tests passed!"
+          else
+            echo "❌ Tests failed"
+            exit 1
+          fi
